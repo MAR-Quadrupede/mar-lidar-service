@@ -1,61 +1,115 @@
 # Microservizio: `mar-lidar-service`
 
-**Perimetral 2D Perception & Saccade Proximity Trigger**  
-*Parte dell'architettura a microservizi M.A.R. (Multi-legged Autonomous Robot)*
+**Percezione perimetrale 2D**, segmentazione a 8 settori, trigger di saccade e **SLAM 2D**.
+
+Primo anello della Active Perception: monitora 360° a basso costo e pubblica alert verso `mar-decision-engine`.  
+Specifica di sistema: [`../ARCHITECTURE.md`](../ARCHITECTURE.md) §5.3 §7 §9.
 
 ---
 
-## Ruolo nell'Architettura a Microservizi
+## Ruolo
 
-`mar-lidar-service` è il primo anello della catena di **Percezione Attiva (Active Perception)** del quadrupede:
-1. **Scansione Perimetrale 360° ad Alta Frequenza**:
-   - Driver per unità LiDAR serie LD06 / LD19 / D300 / OKdo HAT (protocollo seriale 0x54 a 230400 baud) e RPLidar USB.
-   - Applicazione dell'offset fisico di montaggio del robot (`OFFSET_ANGOLO_LIDAR = 90.0°`).
-   - Filtraggio statistico outlier basato su range interquartile (IQR) e smorzamento a media mobile esponenziale (EMA $\alpha = 0.35$).
-   - Segmentazione a 8 settori: `Fronte`, `Front-DX`, `Destra`, `Retro-DX`, `Retro`, `Retro-SX`, `Sinistra`, `Front-SX`.
-2. **Generatore di Trigger Saccadico**:
-   - Calcola la distanza minima da ciascun ostacolo. Se $D < D_{\text{soglia}}$, calcola l'angolo azimutale $\theta_{\text{target}}$ e trasmette l'alert al `mar-decision-engine`.
-3. **Flusso Radar per la Dashboard**:
-   - Pubblica una scansione 360° compressa sul topic `mar/lidar/scan`, utilizzata dalla dashboard Next.js per il rendering della mappa radar real-time.
-4. **Modalità Simulazione (Zero-Hardware Dev)**:
-   - Include un generatore sintetico di scansioni a 360° per sviluppare e testare la pipeline senza hardware collegato.
+1. Driver LiDAR (LD06-family tipicamente **230400** baud / RPLidar USB) con offset di montaggio.
+2. Filtri IQR + EMA (α tipico ~0.45) e segmentazione a **8 settori da 45°**.
+3. Alert di prossimità per saccade / emergenza.
+4. Scan compressa per radar UI (`mar/lidar/scan`).
+5. Motore SLAM (`slam_engine.py`) → pose e mappa occupancy.
+6. Modalità simulata (`LIDAR_SIMULATE=true`) senza hardware.
+
+Può consumare `mar/imu/telemetry` come prior di yaw per SLAM (età max tipica 0.5 s).
 
 ---
 
-## Interfacce e Topic MQTT
+## Settori
 
-| Topic | Tipo | Formato Payload | Descrizione |
-| :--- | :--- | :--- | :--- |
-| `mar/lidar/alert` | Evento (Pub) | `{"theta": 35.0, "sector": "Front-DX", "dist_m": 0.85, "is_emergency": false}` | Trigger di puntamento attivo per il Decision Engine |
-| `mar/lidar/scan` | Flusso (Pub) | `{"timestamp": ..., "points": [[0, 2.5], [4, 2.4]], "sector_mins": {...}}` | Dati point cloud per la mappa radar 2D |
+Ordine orario tipico:
+
+`Fronte` → `Front-DX` → `Destra` → `Retro-DX` → `Retro` → `Retro-SX` → `Sinistra` → `Front-SX`
+
+Alias EN nei payload: es. `FRONT_RIGHT` per Front-DX.
+
+### Soglie alert (`sector_analyzer`)
+
+| Condizione | Soglia tipica |
+| :--- | :--- |
+| `has_alert` | min globale &lt; **1.2 m** |
+| `is_emergency` | min globale &lt; **0.35 m** |
+| Settore “clear” | dopo ~3 sweep vuoti |
 
 ---
 
-## Struttura del Repository
+## Topic MQTT
+
+| Topic | Dir | Descrizione |
+| :--- | :--- | :--- |
+| `mar/lidar/alert` | pub | Trigger saccade: `theta`, `sector`, `dist_m`, `is_emergency`, `sector_mins`, … |
+| `mar/lidar/telemetry` | pub | Stesso schema aggregato per scan |
+| `mar/lidar/scan` | pub | `points[[angle,dist]]`, sector mins, eventuale `slam` embedded |
+| `mar/lidar/status` | pub | connected, driver, port, scan_hz, probe (~1 Hz + heartbeat offline) |
+| `mar/slam/pose` | pub | `x_m`, `y_m`, `theta_deg`, velocità, qualità ICP, … |
+| `mar/slam/map` | pub | pose + cloud downsampled (~2.5 Hz) |
+| `mar/imu/telemetry` | sub | Prior yaw SLAM |
+
+Esempio alert:
+
+```json
+{
+  "has_alert": true,
+  "theta": 45.0,
+  "sector": "Front-DX",
+  "sector_en": "FRONT_RIGHT",
+  "dist_m": 0.85,
+  "front_distance_m": 1.4,
+  "is_emergency": false
+}
+```
+
+Forme complete: [`../ARCHITECTURE.md` §7](../ARCHITECTURE.md).
+
+---
+
+## Variabili d’ambiente
+
+| Env | Tipico | Note |
+| :--- | :--- | :--- |
+| `MQTT_BROKER` / `MQTT_PORT` | mar-mosquitto / 1883 | |
+| `LIDAR_PORT` | `/dev/ttyUSB0` o `/dev/ttyAMA0` | K8s configmap usa spesso `ttyAMA0` |
+| `LIDAR_BAUD` | 230400 | LD06-family |
+| `LIDAR_SIMULATE` | false | true per lab senza hardware |
+| `LIDAR_OFFSET_DEG` | 0.0 | offset montaggio |
+
+---
+
+## Struttura
 
 ```text
 mar-lidar-service/
-├── README.md              # Questo documento
-├── requirements.txt       # pyserial, paho-mqtt, numpy
-├── lidar_driver.py        # Driver hardware LD06/OKdo HAT/RPLIDAR con fallback simulato
-├── sector_analyzer.py     # Logica di segmentazione a 8 settori, filtri IQR ed EMA
-└── main.py                # Demone del microservizio
+├── main.py
+├── lidar_driver.py
+├── sector_analyzer.py
+├── slam_engine.py
+├── requirements.txt
+├── Dockerfile
+└── README.md
 ```
 
 ---
 
-## Avvio del Microservizio
+## Avvio
 
-### 1. Installazione Dipendenze
 ```bash
 pip install -r requirements.txt
+LIDAR_PORT=/dev/ttyUSB0 python main.py
+
+LIDAR_SIMULATE=true python main.py
 ```
 
-### 2. Esecuzione
-```bash
-# Esecuzione standard con LiDAR su porta UART/USB
-LIDAR_PORT=/dev/ttyAMA0 LIDAR_BAUD=230400 python main.py
+In Compose root: `LIDAR_SIMULATE=false` e mount `/dev`.
 
-# In modalità simulata (senza hardware)
-LIDAR_SIMULATE=true python main.py
+### Verifica
+
+```bash
+mosquitto_sub -t 'mar/lidar/status' -v
+mosquitto_sub -t 'mar/lidar/alert' -v
+mosquitto_sub -t 'mar/slam/pose' -v
 ```
