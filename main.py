@@ -179,6 +179,7 @@ def main():
         # Payload completo con tutti gli 8 settori per la sensor fusion
         alert_payload = {
             "timestamp": now,
+            "simulated": SIMULATE,
             "has_alert": analysis["has_alert"],
             "is_emergency": analysis["is_emergency"],
             "theta": analysis.get("target_angle_deg", 0.0),
@@ -243,6 +244,7 @@ def main():
         # Unico payload mar/lidar/scan per scansione (prima veniva pubblicato due volte)
         radar_payload = {
             "timestamp": now,
+            "simulated": SIMULATE,
             "points": downsampled,
             "point_count": len(scan),
             "cloud_count": len(downsampled),
